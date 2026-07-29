@@ -29,7 +29,7 @@ class ServiceDeskPlusClient:
         self.username = Config.SDP_USERNAME
         self.password = Config.SDP_PASSWORD
         self.session: Optional[aiohttp.ClientSession] = None
-        self._http_session: Optional[requests.Session] = None
+        self._http_session = None  # requests.Session when using On-Premise
         self._auth_valid = False
         self.api_type = api_type
         
@@ -84,62 +84,76 @@ class ServiceDeskPlusClient:
                 return False
     
     async def _authenticate_onpremise(self) -> bool:
-        """Authenticate with On-Premise API (requires session cookie + Authtoken)
-        
-        SDP On-Premise v14.7 requires BOTH:
-        1. A valid session cookie (via web login)
-        2. The Authtoken header
+        """Authenticate with On-Premise API.
+
+        Prefer Authtoken-only (works on many On-Premise installs). Fall back to
+        session cookie + Authtoken when username/password are provided and the
+        token-only probe fails.
         """
         try:
             import requests as req
         except ImportError:
             raise Exception("requests library required for On-Premise auth")
-        
+
         self._http_session = req.Session()
         self._http_session.verify = False
-        
-        # Step 1: Get login page for CSRF token
-        r = self._http_session.get(f"{self.base_url}/", timeout=Config.REQUEST_TIMEOUT)
-        csrf_match = re.search(r'name="sdplogincsrfparam" value="([^"]+)"', r.text)
-        if not csrf_match:
-            print("Could not find CSRF token")
-            return False
-        
-        csrf_val = csrf_match.group(1)
-        
-        # Step 2: Login with credentials
-        login_data = {
-            "j_username": self.username or "administrator",
-            "j_password": self.password or "",
-            "sdplogincsrfparam": csrf_val
-        }
-        r = self._http_session.post(
-            f"{self.base_url}/j_security_check",
-            data=login_data,
-            headers={"Accept": "application/json"},
-            timeout=Config.REQUEST_TIMEOUT
-        )
-        
-        if r.status_code != 200:
-            print(f"Login failed: {r.status_code}")
-            return False
-            
-        # Step 3: Verify API access with session + Authtoken
+        # Bypass corporate HTTP proxies for internal SDP hosts
+        self._http_session.trust_env = False
+
         import urllib.parse
         input_data = json.dumps({"list_info": {"start_index": 1, "row_count": 1}})
         url = f"{self.base_url}{Config.API_ENDPOINTS['requests']}?input_data={urllib.parse.quote(input_data)}"
+
+        # Step 1: Try Authtoken-only
         r = self._http_session.get(
             url,
             headers=self._get_headers(),
             timeout=Config.REQUEST_TIMEOUT
         )
-        
         if r.status_code in [200, 201]:
             self._auth_valid = True
             return True
-        else:
-            print(f"On-Premise API auth failed: {r.status_code} - {r.text[:200]}")
+
+        if not (self.username and self.password):
+            print(f"On-Premise Authtoken-only auth failed: {r.status_code} - {r.text[:200]}")
+            print("Set SDP_USERNAME and SDP_PASSWORD to enable session+Authtoken fallback")
             return False
+
+        # Step 2: Fall back to session cookie + Authtoken
+        login_page = self._http_session.get(f"{self.base_url}/", timeout=Config.REQUEST_TIMEOUT)
+        csrf_match = re.search(r'name="sdplogincsrfparam" value="([^"]+)"', login_page.text)
+        if not csrf_match:
+            print("Could not find CSRF token")
+            return False
+
+        login_data = {
+            "j_username": self.username,
+            "j_password": self.password,
+            "sdplogincsrfparam": csrf_match.group(1)
+        }
+        login_resp = self._http_session.post(
+            f"{self.base_url}/j_security_check",
+            data=login_data,
+            headers={"Accept": "application/json"},
+            timeout=Config.REQUEST_TIMEOUT
+        )
+
+        if login_resp.status_code != 200:
+            print(f"Login failed: {login_resp.status_code}")
+            return False
+
+        r = self._http_session.get(
+            url,
+            headers=self._get_headers(),
+            timeout=Config.REQUEST_TIMEOUT
+        )
+
+        if r.status_code in [200, 201]:
+            self._auth_valid = True
+            return True
+
+        print(f"On-Premise API auth failed: {r.status_code} - {r.text[:200]}")
+        return False
     
     def _get_headers(self) -> Dict[str, str]:
         """Get headers for API v3 requests based on API type"""

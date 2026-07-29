@@ -23,7 +23,7 @@ class ServiceDeskPlusClient:
     - Uses `Authtoken` header (capital A)
     """
     
-    def __init__(self, api_type: str = "cloud"):
+    def __init__(self, api_type: Optional[str] = None):
         self.base_url = Config.SDP_BASE_URL.rstrip('/')
         self.api_key = Config.SDP_API_KEY
         self.username = Config.SDP_USERNAME
@@ -31,7 +31,8 @@ class ServiceDeskPlusClient:
         self.session: Optional[aiohttp.ClientSession] = None
         self._http_session = None  # requests.Session when using On-Premise
         self._auth_valid = False
-        self.api_type = api_type
+        # Default to the configured API type (cloud/onpremise) instead of hardcoding
+        self.api_type = api_type or Config.SDP_API_TYPE
         
     async def __aenter__(self):
         await self.authenticate()

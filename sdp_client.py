@@ -71,6 +71,53 @@ class ServiceDeskPlusClient:
     # Methods that can be sent again after a dropped connection without creating duplicates
     _REPEATABLE_METHODS = ("GET",)
 
+    # Fields returned for each entry of a list when the caller does not choose them
+    SUMMARY_FIELDS = {
+        "requests": (
+            "id", "subject", "status", "priority", "requester", "technician", "group",
+            "created_time", "due_by_time", "is_overdue",
+        ),
+        "changes": (
+            "id", "title", "stage", "status", "approval_status", "change_type", "change_owner",
+            "change_requester", "group", "created_time", "scheduled_start_time", "scheduled_end_time",
+        ),
+        "change_tasks": (
+            "id", "title", "status", "owner", "group", "priority", "percentage_completion",
+            "scheduled_start_time", "scheduled_end_time",
+        ),
+    }
+
+    # Status values that the list_tickets tool used to advertise, mapped to the names used by SDP
+    _STATUS_NAMES = {"on_hold": "Onhold"}
+
+    @staticmethod
+    def _list_info(
+        limit: int,
+        start_index: int = 1,
+        fields: Optional[List[str]] = None,
+        summary_fields: Optional[tuple] = None,
+        search_criteria: Optional[List[Dict]] = None,
+        sort_field: Optional[str] = None,
+        sort_order: str = "desc"
+    ) -> Dict[str, Any]:
+        """Build the list_info of a list call.
+
+        Each entry carries 'fields', or the summary fields when none are given; ["*"] asks for every field.
+        """
+        list_info: Dict[str, Any] = {
+            "row_count": max(1, min(int(limit), Config.MAX_LIMIT)),
+            "start_index": max(1, int(start_index)),
+        }
+        if sort_field:
+            list_info["sort_field"] = sort_field
+            list_info["sort_order"] = sort_order
+        fields = list(fields or summary_fields or ())
+        if fields and "*" not in fields:
+            list_info["fields_required"] = fields
+        if search_criteria:
+            list_info["search_criteria"] = search_criteria
+        return list_info
+
     def __init__(self, api_type: Optional[str] = None):
         self.base_url = Config.SDP_BASE_URL.rstrip('/')
         self.api_key = Config.SDP_API_KEY
@@ -280,25 +327,18 @@ class ServiceDeskPlusClient:
         filter_by: Optional[str] = None,
         search_criteria: Optional[List[Dict]] = None,
         sort_field: str = "created_time",
-        sort_order: str = "desc"
+        sort_order: str = "desc",
+        start_index: int = 1,
+        fields: Optional[List[str]] = None
     ) -> Dict[str, Any]:
-        """Get list of requests with optional filtering"""
-        input_data = {
-            "list_info": {
-                "row_count": min(limit, Config.MAX_LIMIT),
-                "start_index": 1,
-                "sort_field": sort_field,
-                "sort_order": sort_order
-            }
-        }
-        
+        """Get list of requests with optional filtering, newest first by default"""
+        list_info = self._list_info(
+            limit, start_index, fields, self.SUMMARY_FIELDS["requests"],
+            search_criteria=search_criteria, sort_field=sort_field, sort_order=sort_order
+        )
         if filter_by:
-            input_data["list_info"]["filter_by"] = {"name": filter_by}
-            
-        if search_criteria:
-            input_data["list_info"]["search_criteria"] = search_criteria
-            
-        return await self._make_request("GET", Config.API_ENDPOINTS["requests"], data=input_data)
+            list_info["filter_by"] = {"name": filter_by}
+        return await self._make_request("GET", Config.API_ENDPOINTS["requests"], data={"list_info": list_info})
         
     async def get_request(self, request_id: str) -> Dict[str, Any]:
         """Get specific request details"""
@@ -523,15 +563,18 @@ class ServiceDeskPlusClient:
         self,
         limit: int = 20,
         filter_by: Optional[str] = None,
-        search_criteria: Optional[List[Dict]] = None
+        search_criteria: Optional[List[Dict]] = None,
+        start_index: int = 1,
+        fields: Optional[List[str]] = None
     ) -> Dict[str, Any]:
-        """Get list of changes"""
-        input_data = {"list_info": {"row_count": min(limit, Config.MAX_LIMIT), "start_index": 1}}
+        """Get list of changes, newest first"""
+        list_info = self._list_info(
+            limit, start_index, fields, self.SUMMARY_FIELDS["changes"],
+            search_criteria=search_criteria, sort_field="created_time", sort_order="desc"
+        )
         if filter_by:
-            input_data["list_info"]["filter_by"] = {"name": filter_by}
-        if search_criteria:
-            input_data["list_info"]["search_criteria"] = search_criteria
-        return await self._make_request("GET", Config.API_ENDPOINTS["changes"], data=input_data)
+            list_info["filter_by"] = {"name": filter_by}
+        return await self._make_request("GET", Config.API_ENDPOINTS["changes"], data={"list_info": list_info})
         
     async def get_change(self, change_id: str) -> Dict[str, Any]:
         """Get specific change details"""
@@ -660,13 +703,19 @@ class ServiceDeskPlusClient:
             result["plan_errors"] = outcome["errors"]
         return result
 
-    async def get_change_tasks(self, change_id: str, limit: int = 100) -> Dict[str, Any]:
-        """Get the tasks of a change (list view omits task descriptions)"""
-        input_data = {"list_info": {"row_count": min(limit, Config.MAX_LIMIT)}}
+    async def get_change_tasks(
+        self,
+        change_id: str,
+        limit: int = 100,
+        start_index: int = 1,
+        fields: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        """Get the tasks of a change (the API never returns task descriptions in a list)"""
+        list_info = self._list_info(limit, start_index, fields, self.SUMMARY_FIELDS["change_tasks"])
         return await self._make_request(
             "GET",
             f"{Config.API_ENDPOINTS['changes']}/{change_id}/tasks",
-            data=input_data
+            data={"list_info": list_info}
         )
 
     async def get_change_task(self, change_id: str, task_id: str) -> Dict[str, Any]:
@@ -1077,8 +1126,33 @@ class ServiceDeskPlusClient:
 
     # ==================== TICKET ALIASES (main.py compatibility) ====================
 
-    async def get_tickets(self, limit: int = 50, status: Optional[str] = None, priority: Optional[str] = None, requester: Optional[str] = None) -> Dict[str, Any]:
-        return await self.get_requests(limit=limit)
+    async def get_tickets(
+        self,
+        limit: int = 50,
+        status: Optional[str] = None,
+        priority: Optional[str] = None,
+        requester: Optional[str] = None,
+        start_index: int = 1,
+        fields: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        """List requests, newest first, filtered by status name, priority name and requester (id, email or name).
+
+        The names are compared without regard to case; a name that does not exist matches nothing.
+        """
+        criteria = []
+        if status:
+            criteria.append({"field": "status.name", "condition": "is", "value": self._STATUS_NAMES.get(status, status)})
+        if priority:
+            criteria.append({"field": "priority.name", "condition": "is", "value": priority})
+        if requester:
+            requester = str(requester)
+            field = "requester.id" if requester.isdigit() else "requester.email_id" if "@" in requester else "requester.name"
+            criteria.append({"field": field, "condition": "is", "value": requester})
+        for criterion in criteria[1:]:
+            criterion["logical_operator"] = "and"
+        return await self.get_requests(
+            limit=limit, search_criteria=criteria or None, start_index=start_index, fields=fields
+        )
 
     async def get_request_worklog(self, request_id: str, limit: int = 20) -> Dict[str, Any]:
         return await self.get_request_worklogs(request_id)
@@ -1095,9 +1169,16 @@ class ServiceDeskPlusClient:
     async def delete_ticket(self, ticket_id: str) -> Dict[str, Any]:
         return await self.delete_request(ticket_id)
 
-    async def search_tickets(self, query: str, limit: int = 20) -> Dict[str, Any]:
-        input_data = {"list_info": {"row_count": min(limit, Config.MAX_LIMIT), "start_index": 1, "search_criteria": [{"field": "subject", "condition": "contains", "value": query}]}}
-        return await self._make_request("GET", Config.API_ENDPOINTS["requests"], data=input_data)
+    async def search_tickets(
+        self,
+        query: str,
+        limit: int = 20,
+        start_index: int = 1,
+        fields: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
+        """List the requests whose subject contains the query, newest first"""
+        criteria = [{"field": "subject", "condition": "contains", "value": query}]
+        return await self.get_requests(limit=limit, search_criteria=criteria, start_index=start_index, fields=fields)
 
     async def get_technicians(self, limit: int = 20) -> Dict[str, Any]:
         input_data = {"list_info": {"row_count": min(limit, Config.MAX_LIMIT), "start_index": 1}}

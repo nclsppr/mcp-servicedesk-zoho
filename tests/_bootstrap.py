@@ -2,9 +2,11 @@
 
 Import this module before importing config, sdp_client or main.
 """
+import json
 import os
 import site
 import sys
+from urllib.parse import parse_qs
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEPS = os.path.join(ROOT, ".deps")
@@ -24,3 +26,33 @@ Config.SDP_USERNAME = ""
 Config.SDP_PASSWORD = ""
 Config.SDP_API_TYPE = "onpremise"
 Config.SDP_PORTAL_ID = "1"
+
+import httpx  # noqa: E402
+
+from sdp_client import ServiceDeskPlusClient  # noqa: E402
+
+
+def json_response(payload, status=200):
+    return httpx.Response(status, json=payload)
+
+
+def input_data(request: httpx.Request):
+    """The input_data sent with a request: from the query string of a GET, else from the form body"""
+    source = request.url.query.decode() if request.method == "GET" else request.content.decode()
+    values = parse_qs(source).get("input_data")
+    return json.loads(values[0]) if values else None
+
+
+def make_client(handler, **attributes) -> ServiceDeskPlusClient:
+    """A client whose requests are answered by 'handler'; every request is recorded in client.requests"""
+    client = ServiceDeskPlusClient()
+    for name, value in attributes.items():
+        setattr(client, name, value)
+    client.requests = []
+
+    def recording_handler(request: httpx.Request) -> httpx.Response:
+        client.requests.append(request)
+        return handler(request)
+
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(recording_handler), follow_redirects=True)
+    return client

@@ -1,39 +1,12 @@
 """Unit tests of the ServiceDesk Plus client. No network: the HTTP transport is mocked."""
-import json
 import unittest
 from urllib.parse import parse_qs
 
-import _bootstrap  # noqa: F401  (must come before the server modules)
+from _bootstrap import input_data, json_response, make_client  # must come before the server modules
 
 import httpx
 
 from sdp_client import SDPError, ServiceDeskPlusClient
-
-
-def json_response(payload, status=200):
-    return httpx.Response(status, json=payload)
-
-
-def input_data(request: httpx.Request):
-    """The input_data sent with a request: from the query string of a GET, else from the form body"""
-    source = request.url.query.decode() if request.method == "GET" else request.content.decode()
-    values = parse_qs(source).get("input_data")
-    return json.loads(values[0]) if values else None
-
-
-def make_client(handler, **attributes) -> ServiceDeskPlusClient:
-    """A client whose requests are answered by 'handler'; every request is recorded in client.requests"""
-    client = ServiceDeskPlusClient()
-    for name, value in attributes.items():
-        setattr(client, name, value)
-    client.requests = []
-
-    def recording_handler(request: httpx.Request) -> httpx.Response:
-        client.requests.append(request)
-        return handler(request)
-
-    client._http = httpx.AsyncClient(transport=httpx.MockTransport(recording_handler), follow_redirects=True)
-    return client
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
@@ -332,6 +305,109 @@ class ChangePlanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["change"], {"id": "5", "fresh": True})
         self.assertEqual(result["plan_errors"], [
             {"field": "roll_out_plan", "error": "API request failed: 403 - Not allowed"}])
+
+
+class ListTests(unittest.IsolatedAsyncioTestCase):
+    """What the list calls ask the API for"""
+
+    @staticmethod
+    def client():
+        return make_client(lambda request: json_response({}))
+
+    @staticmethod
+    def list_info(client):
+        return input_data(client.requests[-1])["list_info"]
+
+    async def test_changes_are_listed_as_a_summary_newest_first(self):
+        client = self.client()
+        await client.get_changes(limit=10)
+
+        self.assertEqual(self.list_info(client), {
+            "row_count": 10, "start_index": 1, "sort_field": "created_time", "sort_order": "desc",
+            "fields_required": list(ServiceDeskPlusClient.SUMMARY_FIELDS["changes"]),
+        })
+
+    async def test_caller_chooses_the_fields_and_the_page(self):
+        client = self.client()
+        await client.get_changes(limit=10, start_index=11, fields=["id", "udf_fields"])
+
+        info = self.list_info(client)
+        self.assertEqual(info["fields_required"], ["id", "udf_fields"])
+        self.assertEqual(info["start_index"], 11)
+
+    async def test_star_asks_for_every_field(self):
+        client = self.client()
+        await client.get_changes(fields=["*"])
+
+        self.assertNotIn("fields_required", self.list_info(client))
+
+    async def test_row_count_stays_within_what_the_api_returns(self):
+        client = self.client()
+        await client.get_changes(limit=500)
+        self.assertEqual(self.list_info(client)["row_count"], 100)
+        await client.get_changes(limit=0, start_index=0)
+        self.assertEqual(self.list_info(client)["row_count"], 1)
+        self.assertEqual(self.list_info(client)["start_index"], 1)
+
+    async def test_change_filter_is_sent_as_search_criteria(self):
+        client = self.client()
+        criteria = [{"field": "title", "condition": "contains", "value": "release"}]
+        await client.get_changes(search_criteria=criteria)
+
+        self.assertEqual(self.list_info(client)["search_criteria"], criteria)
+
+    async def test_change_tasks_are_listed_as_a_summary(self):
+        client = self.client()
+        await client.get_change_tasks("42")
+
+        self.assertEqual(client.requests[0].url.path, "/api/v3/changes/42/tasks")
+        self.assertEqual(self.list_info(client), {
+            "row_count": 100, "start_index": 1,
+            "fields_required": list(ServiceDeskPlusClient.SUMMARY_FIELDS["change_tasks"]),
+        })
+
+    async def test_tickets_without_filter_send_no_criteria(self):
+        client = self.client()
+        await client.get_tickets(limit=5)
+
+        self.assertEqual(client.requests[0].url.path, "/api/v3/requests")
+        self.assertEqual(self.list_info(client), {
+            "row_count": 5, "start_index": 1, "sort_field": "created_time", "sort_order": "desc",
+            "fields_required": list(ServiceDeskPlusClient.SUMMARY_FIELDS["requests"]),
+        })
+
+    async def test_ticket_filters_are_combined_with_and(self):
+        client = self.client()
+        await client.get_tickets(status="Open", priority="high", requester="ada@example.com")
+
+        self.assertEqual(self.list_info(client)["search_criteria"], [
+            {"field": "status.name", "condition": "is", "value": "Open"},
+            {"field": "priority.name", "condition": "is", "value": "high", "logical_operator": "and"},
+            {"field": "requester.email_id", "condition": "is", "value": "ada@example.com", "logical_operator": "and"},
+        ])
+
+    async def test_requester_is_matched_by_id_email_or_name(self):
+        client = self.client()
+        expected = {"4242": "requester.id", "ada@example.com": "requester.email_id", "Ada Lovelace": "requester.name"}
+        for requester, field in expected.items():
+            await client.get_tickets(requester=requester)
+            self.assertEqual(self.list_info(client)["search_criteria"],
+                             [{"field": field, "condition": "is", "value": requester}])
+
+    async def test_former_on_hold_value_is_sent_as_the_name_used_by_sdp(self):
+        client = self.client()
+        await client.get_tickets(status="on_hold")
+
+        self.assertEqual(self.list_info(client)["search_criteria"][0]["value"], "Onhold")
+
+    async def test_ticket_search_looks_in_the_subject(self):
+        client = self.client()
+        await client.search_tickets("printer", limit=3, start_index=4)
+
+        info = self.list_info(client)
+        self.assertEqual(info["search_criteria"], [{"field": "subject", "condition": "contains", "value": "printer"}])
+        self.assertEqual((info["row_count"], info["start_index"]), (3, 4))
+        self.assertEqual(info["fields_required"], list(ServiceDeskPlusClient.SUMMARY_FIELDS["requests"]))
 
 
 if __name__ == "__main__":

@@ -1,37 +1,69 @@
 #!/usr/bin/env python3
 
 import asyncio
-import json
-import os
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 from dotenv import load_dotenv
 
 from mcp.server import Server
-from mcp.server import InitializationOptions, NotificationOptions
 from mcp.server.stdio import stdio_server
 from mcp.types import (
-    CallToolRequest,
     CallToolResult,
-    ListToolsRequest,
     ListToolsResult,
     Tool,
     TextContent,
-    ImageContent,
-    EmbeddedResource,
 )
 
+from compact import to_text
 from sdp_client import SDPError, ServiceDeskPlusClient, log_stderr
 from config import Config
 
 # Load environment variables
 load_dotenv(override=True)
 
+# Shown by the MCP client to the model next to the tools of this server
+INSTRUCTIONS = (
+    "Tools for ServiceDesk Plus (API v3).\n"
+    "Results are compacted: empty values, UI attributes and inline HTML styling are left out, and a user "
+    "referenced by a record is reduced to id, name and email_id. Add \"raw\": true to the arguments of any "
+    "tool to get the unmodified API response.\n"
+    "list_tickets, search_tickets, list_changes and list_change_tasks return a summary of each entry, "
+    "newest first, at most 100 per call: use \"fields\" to choose other fields and \"start_index\" to page "
+    "while list_info.has_more_rows is true.\n"
+    "Changes: create_change and update_change take the API change object. Dates are "
+    "{\"value\": \"<epoch milliseconds>\"}. The plans (roll_out_plan, back_out_plan, impact_details, "
+    "checklist) are given as text or HTML in that object or with set_change_plans. Tasks are added with "
+    "create_change_task.\n"
+    "A failed call is returned as an error carrying the messages of the API."
+)
+
 # Create MCP server
-server = Server("servicedesk-plus")
+server = Server("servicedesk-plus", version="2.1.0", instructions=INSTRUCTIONS)
 
 # One client for the whole life of the server: its HTTP connection stays open between tool calls
 _client: Optional[ServiceDeskPlusClient] = None
+
+# Arguments shared by the tools that read records
+_RAW = {
+    "type": "boolean",
+    "description": "Return the unmodified API response instead of the compacted one (default: false)"
+}
+_START_INDEX = {
+    "type": "integer",
+    "description": "Position of the first entry to return, used to page through the results (default: 1)",
+    "default": 1,
+    "minimum": 1
+}
+
+
+def _fields(kind: str) -> Dict[str, Any]:
+    """Schema of the 'fields' argument of a list tool, naming the fields returned by default"""
+    summary = ", ".join(ServiceDeskPlusClient.SUMMARY_FIELDS[kind])
+    return {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": f"Fields to return for each entry. Default: {summary}. [\"*\"] returns every field."
+    }
 
 
 @asynccontextmanager
@@ -49,42 +81,53 @@ async def handle_list_tools() -> ListToolsResult:
         # ==================== TICKET MANAGEMENT ====================
         Tool(
             name="list_tickets",
-            description="Lấy danh sách tickets từ ServiceDesk Plus với các bộ lọc tùy chọn",
+            description=(
+                "List tickets (requests), newest first, optionally filtered by status, priority and requester. "
+                "Returns a summary of each ticket; get_ticket gives the details of one."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "limit": {
                         "type": "integer",
-                        "description": "Số lượng tickets tối đa (mặc định: 50, tối đa: 1000)",
-                        "default": 50
+                        "description": "Maximum number of tickets (default: 25, max: 100)",
+                        "default": 25
                     },
                     "status": {
                         "type": "string",
-                        "description": "Lọc theo trạng thái ticket",
-                        "enum": ["open", "pending", "resolved", "closed", "cancelled", "on_hold"]
+                        "description": (
+                            "Only tickets with this status name, e.g. Open, Onhold, Resolved, Closed "
+                            "(case-insensitive; a name that does not exist returns nothing)"
+                        )
                     },
                     "priority": {
                         "type": "string",
-                        "description": "Lọc theo mức độ ưu tiên",
-                        "enum": ["low", "medium", "high", "critical"]
+                        "description": (
+                            "Only tickets with this priority name, e.g. Low, Medium, High, Critical "
+                            "(case-insensitive; a name that does not exist returns nothing)"
+                        )
                     },
                     "requester": {
                         "type": "string",
-                        "description": "Lọc theo người yêu cầu (email hoặc ID)"
-                    }
+                        "description": "Only tickets of this requester: user ID, email address or full name"
+                    },
+                    "start_index": _START_INDEX,
+                    "fields": _fields("requests"),
+                    "raw": _RAW
                 }
             }
         ),
         Tool(
             name="get_ticket",
-            description="Lấy thông tin chi tiết của một ticket theo ID",
+            description="Get the full details of a ticket (request) by ID",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "ticket_id": {
                         "type": "string",
-                        "description": "ID của ticket cần lấy thông tin"
-                    }
+                        "description": "ID of the ticket"
+                    },
+                    "raw": _RAW
                 },
                 "required": ["ticket_id"]
             }
@@ -176,19 +219,25 @@ async def handle_list_tools() -> ListToolsResult:
         ),
         Tool(
             name="search_tickets",
-            description="Tìm kiếm tickets theo từ khóa",
+            description=(
+                "List the tickets (requests) whose subject contains a text, newest first. "
+                "Returns a summary of each ticket; get_ticket gives the details of one."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Từ khóa tìm kiếm"
+                        "description": "Text to look for in the subject (case-insensitive)"
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Số lượng kết quả tối đa (mặc định: 50, tối đa: 1000)",
-                        "default": 50
-                    }
+                        "description": "Maximum number of tickets (default: 25, max: 100)",
+                        "default": 25
+                    },
+                    "start_index": _START_INDEX,
+                    "fields": _fields("requests"),
+                    "raw": _RAW
                 },
                 "required": ["query"]
             }
@@ -2940,32 +2989,39 @@ async def handle_list_tools() -> ListToolsResult:
         # ==================== CHANGE MANAGEMENT ====================
         Tool(
             name="list_changes",
-            description="List changes, optionally filtered by a text contained in the title",
+            description=(
+                "List changes, newest first, optionally filtered by a text contained in the title. "
+                "Returns a summary of each change; get_change gives the details of one."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "title_contains": {
                         "type": "string",
-                        "description": "Only return changes whose title contains this text"
+                        "description": "Only return changes whose title contains this text (case-insensitive)"
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of changes (default: 50, max: 100)",
-                        "default": 50
-                    }
+                        "description": "Maximum number of changes (default: 25, max: 100)",
+                        "default": 25
+                    },
+                    "start_index": _START_INDEX,
+                    "fields": _fields("changes"),
+                    "raw": _RAW
                 }
             }
         ),
         Tool(
             name="get_change",
-            description="Get the full details of a change by ID",
+            description="Get the full details of a change by ID, including its plans and roles (tasks: list_change_tasks)",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "change_id": {
                         "type": "string",
                         "description": "ID of the change"
-                    }
+                    },
+                    "raw": _RAW
                 },
                 "required": ["change_id"]
             }
@@ -3026,7 +3082,8 @@ async def handle_list_tools() -> ListToolsResult:
                     "change_id": {
                         "type": "string",
                         "description": "ID of the change"
-                    }
+                    },
+                    "raw": _RAW
                 },
                 "required": ["change_id"]
             }
@@ -3062,14 +3119,25 @@ async def handle_list_tools() -> ListToolsResult:
         ),
         Tool(
             name="list_change_tasks",
-            description="List the tasks of a change (without descriptions; use get_change_task for details)",
+            description=(
+                "List the tasks of a change. Returns a summary of each task; the description of a task "
+                "is only given by get_change_task."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "change_id": {
                         "type": "string",
                         "description": "ID of the change"
-                    }
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of tasks (default: 100, max: 100)",
+                        "default": 100
+                    },
+                    "start_index": _START_INDEX,
+                    "fields": _fields("change_tasks"),
+                    "raw": _RAW
                 },
                 "required": ["change_id"]
             }
@@ -3087,7 +3155,8 @@ async def handle_list_tools() -> ListToolsResult:
                     "task_id": {
                         "type": "string",
                         "description": "ID of the task"
-                    }
+                    },
+                    "raw": _RAW
                 },
                 "required": ["change_id", "task_id"]
             }
@@ -3142,18 +3211,19 @@ async def handle_list_tools() -> ListToolsResult:
 async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> CallToolResult:
     """Handle tool calls"""
     try:
+        # 'raw' is accepted by every tool and is not part of what the tool sends to the API
+        arguments = dict(arguments or {})
+        raw = arguments.pop("raw", False) is True
         async with _shared_client() as client:
             # ==================== TICKET MANAGEMENT ====================
             if name == "list_tickets":
-                limit = arguments.get("limit", 50)
-                status = arguments.get("status")
-                priority = arguments.get("priority")
-                requester = arguments.get("requester")
                 result = await client.get_tickets(
-                    limit=limit, 
-                    status=status, 
-                    priority=priority, 
-                    requester=requester
+                    limit=arguments.get("limit", 25),
+                    status=arguments.get("status"),
+                    priority=arguments.get("priority"),
+                    requester=arguments.get("requester"),
+                    start_index=arguments.get("start_index", 1),
+                    fields=arguments.get("fields")
                 )
                 
             elif name == "get_ticket":
@@ -3172,9 +3242,12 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> CallToolResu
                 result = await client.delete_ticket(ticket_id)
                 
             elif name == "search_tickets":
-                query = arguments["query"]
-                limit = arguments.get("limit", 50)
-                result = await client.search_tickets(query, limit=limit)
+                result = await client.search_tickets(
+                    arguments["query"],
+                    limit=arguments.get("limit", 25),
+                    start_index=arguments.get("start_index", 1),
+                    fields=arguments.get("fields")
+                )
                 
             elif name == "add_ticket_comment":
                 ticket_id = arguments["ticket_id"]
@@ -3840,8 +3913,10 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> CallToolResu
                 title = arguments.get("title_contains")
                 criteria = [{"field": "title", "condition": "contains", "value": title}] if title else None
                 result = await client.get_changes(
-                    limit=arguments.get("limit", 50),
-                    search_criteria=criteria
+                    limit=arguments.get("limit", 25),
+                    search_criteria=criteria,
+                    start_index=arguments.get("start_index", 1),
+                    fields=arguments.get("fields")
                 )
 
             elif name == "get_change":
@@ -3860,7 +3935,12 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> CallToolResu
                 result = await client.set_change_plans(arguments["change_id"], arguments["plans"])
 
             elif name == "list_change_tasks":
-                result = await client.get_change_tasks(arguments["change_id"])
+                result = await client.get_change_tasks(
+                    arguments["change_id"],
+                    limit=arguments.get("limit", 100),
+                    start_index=arguments.get("start_index", 1),
+                    fields=arguments.get("fields")
+                )
 
             elif name == "get_change_task":
                 result = await client.get_change_task(arguments["change_id"], arguments["task_id"])
@@ -3874,29 +3954,14 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> CallToolResu
                 )
 
             else:
-                result = {"error": f"Unknown tool: {name}"}
-        
-        return CallToolResult(
-            content=[
-                TextContent(
-                    type="text",
-                    text=json.dumps(result, indent=2, ensure_ascii=False)
-                )
-            ]
-        )
-        
+                raise ValueError(f"Unknown tool: {name}")
+
+        return CallToolResult(content=[TextContent(type="text", text=to_text(result, raw=raw))])
+
     except Exception as e:
         # Report the failure as a tool error so that the caller does not take it for a result
         error = e.to_dict() if isinstance(e, SDPError) else {"error": str(e) or type(e).__name__}
-        return CallToolResult(
-            content=[
-                TextContent(
-                    type="text",
-                    text=json.dumps(error, indent=2, ensure_ascii=False)
-                )
-            ],
-            isError=True
-        )
+        return CallToolResult(content=[TextContent(type="text", text=to_text(error, raw=True))], isError=True)
 
 async def main():
     """Main function to run the MCP server"""
@@ -3911,18 +3976,8 @@ async def main():
     # Run the server
     try:
         async with stdio_server() as (read_stream, write_stream):
-            await server.run(
-                read_stream,
-                write_stream,
-                InitializationOptions(
-                    server_name="servicedesk-plus",
-                    server_version="2.0.0",
-                    capabilities=server.get_capabilities(
-                        notification_options=NotificationOptions(tools_changed=False),
-                        experimental_capabilities=None,
-                    ),
-                ),
-            )
+            # Name, version, capabilities and instructions come from the server object
+            await server.run(read_stream, write_stream, server.create_initialization_options())
     finally:
         if _client is not None:
             await _client.close()

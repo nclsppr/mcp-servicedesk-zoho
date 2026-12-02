@@ -26,7 +26,8 @@ class Config:
     # Request Settings
     REQUEST_TIMEOUT: int = int(os.getenv("SDP_TIMEOUT", "30"))
     DEFAULT_LIMIT: int = 20
-    MAX_LIMIT: int = 1000
+    # The API returns at most 100 rows per call, whatever row_count asks for
+    MAX_LIMIT: int = 100
 
     # API Endpoints (ServiceDesk Plus API v3)
     API_ENDPOINTS = {

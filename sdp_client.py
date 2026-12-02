@@ -6,6 +6,7 @@ Reference:
 """
 
 import aiohttp
+import html
 import json
 import re
 import sys
@@ -506,20 +507,124 @@ class ServiceDeskPlusClient:
         )
         
     async def create_change(self, change_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Create a new change - title is mandatory"""
+        """Create a new change - title is mandatory.
+
+        Plans (roll_out_plan, back_out_plan, ...) given in change_data are applied right after the creation.
+        """
         if "title" not in change_data:
             raise ValueError("Required field 'title' is missing")
-        wrapper = {"change": change_data}
-        return await self._make_request("POST", Config.API_ENDPOINTS["changes"], data=wrapper)
-        
+        fields, plans = self._split_change_plans(change_data)
+        result = await self._make_request("POST", Config.API_ENDPOINTS["changes"], data={"change": fields})
+        if plans:
+            result = await self._apply_change_plans(result["change"]["id"], plans)
+        return result
+
     async def update_change(self, change_id: str, update_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Update an existing change"""
-        wrapper = {"change": update_data}
+        """Update an existing change, including its plans (roll_out_plan, back_out_plan, ...)"""
+        fields, plans = self._split_change_plans(update_data)
+        if not fields and not plans:
+            raise ValueError("Nothing to update: no change field or plan was given")
+        result = None
+        if fields:
+            result = await self._make_request(
+                "PUT",
+                f"{Config.API_ENDPOINTS['changes']}/{change_id}",
+                data={"change": fields}
+            )
+        if plans:
+            result = await self._apply_change_plans(change_id, plans)
+        return result
+
+    # ----- Change plans (descriptive fields) -----
+    # The plans of a change are not fields of the change object: the API rejects them there
+    # ("Invalid Input"). Each one is a "descriptive field" sub-resource with its own id.
+
+    CHANGE_DESCRIPTIVE_FIELDS = (
+        "roll_out_plan", "back_out_plan", "impact_details", "checklist",
+        "review_details", "close_details", "release_description", "uat_description",
+    )
+
+    def _split_change_plans(self, change_data: Dict[str, Any]):
+        """Separate the regular change fields from the plans that carry a value"""
+        fields, plans = {}, {}
+        for key, value in change_data.items():
+            if key not in self.CHANGE_DESCRIPTIVE_FIELDS:
+                fields[key] = value
+            elif self._plan_html(value) is not None:
+                plans[key] = value
+        return fields, plans
+
+    @staticmethod
+    def _plan_html(value: Any) -> Optional[str]:
+        """Normalize a plan value to HTML.
+
+        Accepts HTML, plain text, or the {"description": ...} object returned by the API.
+        Returns None when there is nothing to write (so a copied change skips its empty plans).
+        """
+        if isinstance(value, dict):
+            value = value.get("description")
+        if value is None:
+            return None
+        text = str(value)
+        if not text.strip() or re.search(r"<[a-zA-Z/!][^>]*>", text):
+            return text
+        # Plain text: the SDP editor stores one <div> per line
+        return "".join(f"<div>{html.escape(line, quote=False)}<br /></div>" for line in text.splitlines())
+
+    async def get_change_descriptive_fields(self, change_id: str) -> Dict[str, Any]:
+        """Get the plans of a change (name, id, stage, description)"""
+        return await self._make_request(
+            "GET",
+            f"{Config.API_ENDPOINTS['changes']}/{change_id}/descriptive_fields"
+        )
+
+    async def update_change_descriptive_field(self, change_id: str, field_id: str, description: str) -> Dict[str, Any]:
+        """Write the HTML content of one plan of a change"""
         return await self._make_request(
             "PUT",
-            f"{Config.API_ENDPOINTS['changes']}/{change_id}",
-            data=wrapper
+            f"{Config.API_ENDPOINTS['changes']}/{change_id}/descriptive_fields/{field_id}",
+            data={"descriptive_field": {"description": description}}
         )
+
+    async def set_change_plans(self, change_id: str, plans: Dict[str, Any]) -> Dict[str, Any]:
+        """Set several plans of a change by name.
+
+        Returns {"descriptive_fields": [updated fields]} plus "errors" for the plans that could not be set.
+        """
+        unknown = [name for name in plans if name not in self.CHANGE_DESCRIPTIVE_FIELDS]
+        if unknown:
+            raise ValueError(
+                f"Unknown plan(s): {', '.join(unknown)}. Valid names: {', '.join(self.CHANGE_DESCRIPTIVE_FIELDS)}"
+            )
+        listing = await self.get_change_descriptive_fields(change_id)
+        field_ids = {field["name"]: field["id"] for field in listing.get("descriptive_fields", [])}
+
+        updated, errors = [], []
+        for name, value in plans.items():
+            description = self._plan_html(value)
+            if description is None:
+                continue
+            if name not in field_ids:
+                errors.append({"field": name, "error": "This change has no such plan (its workflow has no matching stage)"})
+                continue
+            try:
+                response = await self.update_change_descriptive_field(change_id, field_ids[name], description)
+                updated.append(response.get("descriptive_field", response))
+            except Exception as e:
+                errors.append({"field": name, "error": str(e)})
+
+        result: Dict[str, Any] = {"descriptive_fields": updated}
+        if errors:
+            result["errors"] = errors
+        return result
+
+    async def _apply_change_plans(self, change_id: str, plans: Dict[str, Any]) -> Dict[str, Any]:
+        """Set the plans, then return the change as it now is (with "plan_errors" if some failed)"""
+        outcome = await self.set_change_plans(change_id, plans)
+        result = await self.get_change(change_id)
+        if outcome.get("errors"):
+            result["plan_errors"] = outcome["errors"]
+        return result
 
     async def get_change_tasks(self, change_id: str, limit: int = 100) -> Dict[str, Any]:
         """Get the tasks of a change (list view omits task descriptions)"""

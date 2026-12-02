@@ -2963,7 +2963,9 @@ async def handle_list_tools() -> ListToolsResult:
                 "Create a change. 'change' is the raw SDP v3 change object "
                 "(title, description, template, change_type, group, change_owner, "
                 "change_requester, change_manager, site, account, roles, udf_fields, "
-                "roll_out_plan, back_out_plan, impact_details, ...)"
+                "scheduled_start_time, scheduled_end_time, ...). It may also carry the plans "
+                "(roll_out_plan, back_out_plan, impact_details, checklist) as HTML or plain text; "
+                "they are written right after the creation. Tasks are added with create_change_task."
             ),
             inputSchema={
                 "type": "object",
@@ -2978,7 +2980,12 @@ async def handle_list_tools() -> ListToolsResult:
         ),
         Tool(
             name="update_change",
-            description="Update fields of an existing change with a raw SDP v3 change object",
+            description=(
+                "Update fields of an existing change with a raw SDP v3 change object. "
+                "Dates are {\"value\": \"<epoch ms>\"}. Plans (roll_out_plan, back_out_plan, "
+                "impact_details, checklist, review_details, close_details) can be given too, "
+                "as HTML or plain text."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -2992,6 +2999,52 @@ async def handle_list_tools() -> ListToolsResult:
                     }
                 },
                 "required": ["change_id", "change"]
+            }
+        ),
+        Tool(
+            name="get_change_plans",
+            description=(
+                "Get the plans of a change: roll_out_plan, back_out_plan, impact_details, checklist, "
+                "review_details, close_details (name, stage, HTML description, last update)"
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "change_id": {
+                        "type": "string",
+                        "description": "ID of the change"
+                    }
+                },
+                "required": ["change_id"]
+            }
+        ),
+        Tool(
+            name="set_change_plans",
+            description=(
+                "Write one or more plans of a change. Each value is HTML or plain text "
+                "(plain text becomes one line per <div>). Only the plans given are changed."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "change_id": {
+                        "type": "string",
+                        "description": "ID of the change"
+                    },
+                    "plans": {
+                        "type": "object",
+                        "description": "Plans to write, keyed by name",
+                        "properties": {
+                            "roll_out_plan": {"type": "string", "description": "Roll out plan"},
+                            "back_out_plan": {"type": "string", "description": "Back out plan"},
+                            "impact_details": {"type": "string", "description": "Impact details"},
+                            "checklist": {"type": "string", "description": "Checklist"},
+                            "review_details": {"type": "string", "description": "Review details"},
+                            "close_details": {"type": "string", "description": "Close details"}
+                        }
+                    }
+                },
+                "required": ["change_id", "plans"]
             }
         ),
         Tool(
@@ -3786,6 +3839,12 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> CallToolResu
 
             elif name == "update_change":
                 result = await client.update_change(arguments["change_id"], arguments["change"])
+
+            elif name == "get_change_plans":
+                result = await client.get_change_descriptive_fields(arguments["change_id"])
+
+            elif name == "set_change_plans":
+                result = await client.set_change_plans(arguments["change_id"], arguments["plans"])
 
             elif name == "list_change_tasks":
                 result = await client.get_change_tasks(arguments["change_id"])

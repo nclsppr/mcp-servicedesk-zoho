@@ -5,159 +5,178 @@ Reference:
 - On-Premise: https://www.manageengine.com/products/service-desk/sdpod-v3-api/
 """
 
-import aiohttp
+import asyncio
 import html
 import json
 import re
 import sys
 from urllib.parse import urlencode
 from typing import Dict, Any, List, Optional
+
+import httpx
+
 from config import Config
+
+
+# A text is taken for HTML when it contains one of these tags; "<new>" or "a < b" are plain text
+_HTML_TAG = re.compile(
+    r"</?(?:div|p|br|span|ul|ol|li|a|b|i|u|strong|em|table|thead|tbody|tr|td|th|h[1-6]|pre|code|img|font|"
+    r"blockquote|hr)\b[^>]*>",
+    re.IGNORECASE,
+)
+
+
+def log_stderr(message: str) -> None:
+    """Write a diagnostic to stderr: stdout is reserved for the MCP JSON-RPC stream"""
+    stream = sys.stderr
+    if stream is not None:  # pythonw.exe has no stderr unless the parent process provides one
+        print(message, file=stream)
+
+
+class SDPError(Exception):
+    """A ServiceDesk Plus API call failed.
+
+    Carries the HTTP status and the messages returned by the API (each with a status code,
+    the offending field when there is one, and a text).
+    """
+
+    def __init__(self, message: str, http_status: Optional[int] = None, messages: Optional[List[Dict]] = None):
+        super().__init__(message)
+        self.http_status = http_status
+        self.messages = messages or []
+
+    def to_dict(self) -> Dict[str, Any]:
+        result: Dict[str, Any] = {"error": str(self)}
+        if self.http_status is not None:
+            result["http_status"] = self.http_status
+        if self.messages:
+            result["messages"] = self.messages
+        return result
 
 
 class ServiceDeskPlusClient:
     """Client for interacting with ServiceDesk Plus API v3
-    
+
     Supports both Cloud and On-Premise versions with appropriate authentication.
-    
-    Note for On-Premise (v14.7):
-    - Requires BOTH session cookie (via web login) AND Authtoken header
-    - Uses `Authtoken` header (capital A)
+
+    One instance keeps its HTTP connection open, so it can be reused for many calls,
+    including concurrent ones.
+
+    Note for On-Premise:
+    - The `Authtoken` header (capital A) is enough on most installs.
+    - When SDP_USERNAME and SDP_PASSWORD are set, a web session (cookie) is opened
+      next to the Authtoken if the Authtoken alone is refused.
     """
-    
+
+    # Methods that can be sent again after a dropped connection without creating duplicates
+    _REPEATABLE_METHODS = ("GET",)
+
     def __init__(self, api_type: Optional[str] = None):
         self.base_url = Config.SDP_BASE_URL.rstrip('/')
         self.api_key = Config.SDP_API_KEY
         self.username = Config.SDP_USERNAME
         self.password = Config.SDP_PASSWORD
-        self.session: Optional[aiohttp.ClientSession] = None
-        self._http_session = None  # requests.Session when using On-Premise
+        self._http: Optional[httpx.AsyncClient] = None
         self._auth_valid = False
+        self._auth_lock: Optional[asyncio.Lock] = None
         # Default to the configured API type (cloud/onpremise) instead of hardcoding
         self.api_type = api_type or Config.SDP_API_TYPE
-        
+
     async def __aenter__(self):
         await self.authenticate()
         return self
-        
+
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         await self.close()
-        
+
     async def close(self):
-        if self.session:
-            await self.session.close()
-            self.session = None
-            
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
+        self._auth_valid = False
+
+    def _get_http(self) -> httpx.AsyncClient:
+        """The HTTP client: created on first use, keeps connections alive between calls"""
+        if self._http is None:
+            self._http = httpx.AsyncClient(
+                # Cloud always verifies certificates; On-Premise follows SDP_VERIFY_SSL
+                verify=Config.SDP_VERIFY_SSL if self.api_type == "onpremise" else True,
+                # Do not read proxy settings from the environment: SDP is reached directly
+                trust_env=False,
+                follow_redirects=True,
+                timeout=httpx.Timeout(Config.REQUEST_TIMEOUT, connect=min(10, Config.REQUEST_TIMEOUT)),
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5, keepalive_expiry=60),
+            )
+        return self._http
+
     async def authenticate(self) -> bool:
-        """Authenticate with ServiceDesk Plus"""
+        """Check the credentials with a small read. Done once: later calls return immediately."""
         if self._auth_valid:
             return True
-            
+
         if not self.api_key:
-            print("API Key not configured", file=sys.stderr)
+            log_stderr("API Key not configured")
             return False
-            
-        try:
-            if self.api_type == "onpremise":
-                return await self._authenticate_onpremise()
-            else:
-                return await self._authenticate_cloud()
-                        
-        except Exception as e:
-            print(f"Authentication error: {e}", file=sys.stderr)
-            return False
-    
-    async def _authenticate_cloud(self) -> bool:
-        """Authenticate with Cloud API"""
-        if not self.session:
-            timeout = aiohttp.ClientTimeout(total=Config.REQUEST_TIMEOUT)
-            self.session = aiohttp.ClientSession(timeout=timeout)
-            
-        async with self.session.get(
-            f"{self.base_url}{Config.API_ENDPOINTS['requests']}",
-            headers=self._get_headers(),
-            params={"input_data": "{}"}
-        ) as response:
-            if response.status in [200, 201]:
-                self._auth_valid = True
+
+        if self._auth_lock is None:
+            self._auth_lock = asyncio.Lock()
+        async with self._auth_lock:
+            if self._auth_valid:
                 return True
-            else:
-                text = await response.text()
-                print(f"Authentication failed: {response.status} - {text}", file=sys.stderr)
-                return False
-    
-    async def _authenticate_onpremise(self) -> bool:
-        """Authenticate with On-Premise API.
+            try:
+                self._auth_valid = await self._check_credentials()
+            except Exception as e:
+                log_stderr(f"Authentication error: {e}")
+                self._auth_valid = False
+            return self._auth_valid
 
-        Prefer Authtoken-only (works on many On-Premise installs). Fall back to
-        session cookie + Authtoken when username/password are provided and the
-        token-only probe fails.
-        """
-        try:
-            import requests as req
-        except ImportError:
-            raise Exception("requests library required for On-Premise auth")
-
-        self._http_session = req.Session()
-        self._http_session.verify = False
-        # Bypass corporate HTTP proxies for internal SDP hosts
-        self._http_session.trust_env = False
-
-        import urllib.parse
+    async def _check_credentials(self) -> bool:
+        """Probe the API with the Authtoken; On-Premise falls back to a web session when configured"""
+        http = self._get_http()
         input_data = json.dumps({"list_info": {"start_index": 1, "row_count": 1}})
-        url = f"{self.base_url}{Config.API_ENDPOINTS['requests']}?input_data={urllib.parse.quote(input_data)}"
+        url = f"{self.base_url}{Config.API_ENDPOINTS['requests']}?{urlencode({'input_data': input_data})}"
 
         # Step 1: Try Authtoken-only
-        r = self._http_session.get(
-            url,
-            headers=self._get_headers(),
-            timeout=Config.REQUEST_TIMEOUT
-        )
+        r = await http.get(url, headers=self._get_headers())
         if r.status_code in [200, 201]:
-            self._auth_valid = True
             return True
 
+        if self.api_type != "onpremise":
+            log_stderr(f"Authentication failed: {r.status_code} - {r.text[:200]}")
+            return False
+
         if not (self.username and self.password):
-            print(f"On-Premise Authtoken-only auth failed: {r.status_code} - {r.text[:200]}", file=sys.stderr)
-            print("Set SDP_USERNAME and SDP_PASSWORD to enable session+Authtoken fallback", file=sys.stderr)
+            log_stderr(f"On-Premise Authtoken-only auth failed: {r.status_code} - {r.text[:200]}")
+            log_stderr("Set SDP_USERNAME and SDP_PASSWORD to enable session+Authtoken fallback")
             return False
 
         # Step 2: Fall back to session cookie + Authtoken
-        login_page = self._http_session.get(f"{self.base_url}/", timeout=Config.REQUEST_TIMEOUT)
+        login_page = await http.get(f"{self.base_url}/")
         csrf_match = re.search(r'name="sdplogincsrfparam" value="([^"]+)"', login_page.text)
         if not csrf_match:
-            print("Could not find CSRF token", file=sys.stderr)
+            log_stderr("Could not find CSRF token")
             return False
 
-        login_data = {
-            "j_username": self.username,
-            "j_password": self.password,
-            "sdplogincsrfparam": csrf_match.group(1)
-        }
-        login_resp = self._http_session.post(
+        login_resp = await http.post(
             f"{self.base_url}/j_security_check",
-            data=login_data,
-            headers={"Accept": "application/json"},
-            timeout=Config.REQUEST_TIMEOUT
+            data={
+                "j_username": self.username,
+                "j_password": self.password,
+                "sdplogincsrfparam": csrf_match.group(1)
+            },
+            headers={"Accept": "application/json"}
         )
-
         if login_resp.status_code != 200:
-            print(f"Login failed: {login_resp.status_code}", file=sys.stderr)
+            log_stderr(f"Login failed: {login_resp.status_code}")
             return False
 
-        r = self._http_session.get(
-            url,
-            headers=self._get_headers(),
-            timeout=Config.REQUEST_TIMEOUT
-        )
-
+        r = await http.get(url, headers=self._get_headers())
         if r.status_code in [200, 201]:
-            self._auth_valid = True
             return True
 
-        print(f"On-Premise API auth failed: {r.status_code} - {r.text[:200]}", file=sys.stderr)
+        log_stderr(f"On-Premise API auth failed: {r.status_code} - {r.text[:200]}")
         return False
-    
+
     def _get_headers(self) -> Dict[str, str]:
         """Get headers for API v3 requests based on API type"""
         base_headers = {
@@ -174,68 +193,83 @@ class ServiceDeskPlusClient:
         return base_headers
     
     async def _make_request(
-        self, 
-        method: str, 
+        self,
+        method: str,
         endpoint: str,
         data: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        """Make HTTP request to ServiceDesk Plus API v3"""
-        if not await self.authenticate():
-            raise Exception("Authentication failed")
-        
+        """Make HTTP request to ServiceDesk Plus API v3.
+
+        'data' is sent as the input_data parameter: in the query string for GET, in the form body otherwise.
+        Raises SDPError when the transport or the API fails.
+        """
+        if not self.api_key:
+            raise SDPError("Authentication failed: SDP_API_KEY is not configured")
+        # The Authtoken header authenticates each request by itself, so no probe is needed.
+        # A web session is only opened when credentials are configured for the fallback.
+        if self.username and self.password and not await self.authenticate():
+            raise SDPError("Authentication failed")
+
         url = f"{self.base_url}{endpoint}"
-        headers = self._get_headers()
-        
-        if self.api_type == "onpremise" and self._http_session:
-            return await self._make_onpremise_request(method, url, data, headers)
-        else:
-            return await self._make_aiohttp_request(method, url, data, headers)
-    
-    async def _make_onpremise_request(self, method, url, data, headers):
-        """Make request using requests.Session (for On-Premise with session cookies)"""
-        kw = {"headers": headers, "timeout": Config.REQUEST_TIMEOUT}
-        try:
+        query = dict(params or {})
+        form = None
+        if data:
             if method == "GET":
-                if data:
-                    sep = "&" if "?" in url else "?"
-                    url += sep + urlencode({"input_data": json.dumps(data)})
-                r = self._http_session.get(url, **kw)
-            elif method == "POST":
-                kw["data"] = {"input_data": json.dumps(data)} if data else {}
-                r = self._http_session.post(url, **kw)
-            elif method == "PUT":
-                kw["data"] = {"input_data": json.dumps(data)} if data else {}
-                r = self._http_session.put(url, **kw)
-            elif method == "DELETE":
-                r = self._http_session.delete(url, **kw)
-            
-            if r.status_code in [200, 201]:
-                return r.json()
-            else:
-                raise Exception(f"API request failed: {r.status_code} - {r.text[:500]}")
-        except Exception as e:
-            if "API request failed" in str(e):
-                raise
-            raise Exception(f"Request failed: {e}")
-    
-    async def _make_aiohttp_request(self, method, url, data, headers):
-        """Make request using aiohttp (for Cloud API)"""
+                query["input_data"] = json.dumps(data)
+            elif method in ("POST", "PUT"):
+                form = {"input_data": json.dumps(data)}
+        if query:
+            url += ("&" if "?" in url else "?") + urlencode(query)
+
+        response = await self._send(method, url, form)
+        if response.status_code in [200, 201]:
+            try:
+                return response.json()
+            except ValueError:
+                raise SDPError(
+                    f"API returned a non-JSON response: {response.text[:200]}", response.status_code
+                ) from None
+        raise self._error_from_response(response)
+
+    async def _send(self, method: str, url: str, form: Optional[Dict[str, str]]) -> httpx.Response:
+        """Send one request, retrying once when that is safe"""
+        http = self._get_http()
+        last_error: Optional[Exception] = None
+        for _attempt in range(2):
+            try:
+                return await http.request(method, url, headers=self._get_headers(), data=form)
+            except httpx.TransportError as e:
+                last_error = e
+                # Repeat when the connection could not be opened: the server cannot have received
+                # the request. A read is also repeated when the connection dropped (for example a
+                # keep-alive connection closed by the server). Timeouts are not repeated.
+                never_sent = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
+                dropped = isinstance(e, (httpx.NetworkError, httpx.RemoteProtocolError))
+                if not (never_sent or (method in self._REPEATABLE_METHODS and dropped)):
+                    break
+        raise SDPError(f"Request failed: {type(last_error).__name__}: {last_error}") from last_error
+
+    @staticmethod
+    def _error_from_response(response: httpx.Response) -> SDPError:
+        """Build the error for a failed call from the messages of the API, falling back to the raw body"""
+        messages: List[Dict] = []
         try:
-            async with self.session.request(
-                method, url,
-                headers=headers,
-                data=urlencode({"input_data": json.dumps(data)}).encode() if data else None,
-                timeout=aiohttp.ClientTimeout(total=Config.REQUEST_TIMEOUT)
-            ) as response:
-                text = await response.text()
-                if response.status in [200, 201]:
-                    return json.loads(text)
-                else:
-                    raise Exception(f"API request failed: {response.status} - {text[:500]}")
-        except aiohttp.ClientError as e:
-            raise Exception(f"Request failed: {e}")
-            
+            status = response.json().get("response_status")
+            if isinstance(status, list):
+                status = status[0] if status else {}
+            messages = [m for m in (status or {}).get("messages") or [] if isinstance(m, dict)]
+        except (ValueError, AttributeError):
+            pass
+        if messages:
+            detail = "; ".join(
+                str(m.get("message", "")) + (f" (field: {m['field']})" if m.get("field") else "")
+                for m in messages
+            )
+        else:
+            detail = response.text[:500]
+        return SDPError(f"API request failed: {response.status_code} - {detail}", response.status_code, messages)
+
 
 
     # ==================== REQUEST (TICKET) MANAGEMENT ====================
@@ -566,7 +600,7 @@ class ServiceDeskPlusClient:
         if value is None:
             return None
         text = str(value)
-        if not text.strip() or re.search(r"<[a-zA-Z/!][^>]*>", text):
+        if not text.strip() or _HTML_TAG.search(text):
             return text
         # Plain text: the SDP editor stores one <div> per line
         return "".join(f"<div>{html.escape(line, quote=False)}<br /></div>" for line in text.splitlines())
@@ -1367,7 +1401,7 @@ class ServiceDeskPlusClient:
     async def get_admin_user_login_history(self, user_id: str) -> Dict[str, Any]:
         return await self._make_request("GET", Config.API_ENDPOINTS["admin_user_login_history"].format(user_id=user_id))
 
-    async def get_admin_user_activity_log(self, user_id: str) -> Dict[str, Any]:
+    async def get_admin_user_activitylog_stderr(self, user_id: str) -> Dict[str, Any]:
         return await self._make_request("GET", Config.API_ENDPOINTS["admin_user_activity_log"].format(user_id=user_id))
 
     # ==================== ADMIN: TECHNICIANS ====================

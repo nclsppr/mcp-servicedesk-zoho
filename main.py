@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 
@@ -20,7 +21,7 @@ from mcp.types import (
     EmbeddedResource,
 )
 
-from sdp_client import ServiceDeskPlusClient
+from sdp_client import SDPError, ServiceDeskPlusClient, log_stderr
 from config import Config
 
 # Load environment variables
@@ -28,6 +29,18 @@ load_dotenv(override=True)
 
 # Create MCP server
 server = Server("servicedesk-plus")
+
+# One client for the whole life of the server: its HTTP connection stays open between tool calls
+_client: Optional[ServiceDeskPlusClient] = None
+
+
+@asynccontextmanager
+async def _shared_client():
+    """Give a tool call the shared client, creating it on first use"""
+    global _client
+    if _client is None:
+        _client = ServiceDeskPlusClient()
+    yield _client
 
 @server.list_tools()
 async def handle_list_tools() -> ListToolsResult:
@@ -3129,7 +3142,7 @@ async def handle_list_tools() -> ListToolsResult:
 async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> CallToolResult:
     """Handle tool calls"""
     try:
-        async with ServiceDeskPlusClient() as client:
+        async with _shared_client() as client:
             # ==================== TICKET MANAGEMENT ====================
             if name == "list_tickets":
                 limit = arguments.get("limit", 50)
@@ -3873,13 +3886,16 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> CallToolResu
         )
         
     except Exception as e:
+        # Report the failure as a tool error so that the caller does not take it for a result
+        error = e.to_dict() if isinstance(e, SDPError) else {"error": str(e) or type(e).__name__}
         return CallToolResult(
             content=[
                 TextContent(
                     type="text",
-                    text=json.dumps({"error": str(e)}, indent=2, ensure_ascii=False)
+                    text=json.dumps(error, indent=2, ensure_ascii=False)
                 )
-            ]
+            ],
+            isError=True
         )
 
 async def main():
@@ -3887,27 +3903,29 @@ async def main():
     # Validate configuration
     config_validation = Config.validate_config()
     if not config_validation["valid"]:
-        import sys
-
-        print("Configuration errors:", file=sys.stderr)
+        log_stderr("Configuration errors:")
         for issue in config_validation["issues"]:
-            print(f"  - {issue}", file=sys.stderr)
+            log_stderr(f"  - {issue}")
         return
     
     # Run the server
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(
-            read_stream,
-            write_stream,
-            InitializationOptions(
-                server_name="servicedesk-plus",
-                server_version="2.0.0",
-                capabilities=server.get_capabilities(
-                    notification_options=NotificationOptions(tools_changed=False),
-                    experimental_capabilities=None,
+    try:
+        async with stdio_server() as (read_stream, write_stream):
+            await server.run(
+                read_stream,
+                write_stream,
+                InitializationOptions(
+                    server_name="servicedesk-plus",
+                    server_version="2.0.0",
+                    capabilities=server.get_capabilities(
+                        notification_options=NotificationOptions(tools_changed=False),
+                        experimental_capabilities=None,
+                    ),
                 ),
-            ),
-        )
+            )
+    finally:
+        if _client is not None:
+            await _client.close()
 
 if __name__ == "__main__":
     asyncio.run(main())

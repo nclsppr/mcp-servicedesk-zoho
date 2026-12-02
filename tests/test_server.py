@@ -159,5 +159,74 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.requests, [])
 
 
+# Tools inherited from the original project that have never worked: their handler calls the client
+# with arguments it does not take, or a method it does not have, and fails before any request.
+BROKEN_HANDLERS = {
+    "list_configuration_items", "get_configuration_item", "create_configuration_item",
+    "update_configuration_item", "delete_configuration_item",
+    "list_assets", "list_software_licenses", "list_contracts", "list_purchase_orders",
+    "list_user_groups", "list_admin_users", "list_admin_technicians", "list_departments", "list_locations",
+    "convert_user_to_technician", "reset_admin_user_password", "search_admin_users",
+    "get_admin_user_login_history", "get_admin_user_activity_log",
+}
+
+
+def sample(schema, name=""):
+    """A value accepted by a JSON schema, to call a tool with"""
+    if "enum" in schema:
+        return schema["enum"][0]
+    kind = schema.get("type")
+    if kind == "object":
+        properties = schema.get("properties", {})
+        extra = schema.get("additionalProperties")
+        if not properties and isinstance(extra, dict):
+            return {"module": sample(extra)}
+        if not properties:
+            # An API object without declared fields: give it the fields that the client checks
+            return {"title": "x", "name": "x", "subject": "x", "email_id": "x@example.com"}
+        required = schema.get("required") or list(properties)[:1]
+        return {key: sample(properties[key], key) for key in required if key in properties}
+    if kind == "array":
+        return [sample(schema.get("items", {"type": "string"}), name)]
+    if kind == "string":
+        return __file__ if name == "file_path" else "1"
+    return {"integer": 1, "number": 1.0, "boolean": True}.get(kind, "1")
+
+
+class DispatchTests(unittest.IsolatedAsyncioTestCase):
+    """Every tool is called once against an API that accepts everything"""
+
+    async def test_every_handler_reaches_the_api_except_the_known_broken_ones(self):
+        def accept(request):
+            record = {"id": "1", "name": "x", "title": "x"}
+            return json_response({
+                "response_status": {"status_code": 2000, "status": "success"},
+                "change": record, "request": record, "task": record, "user": record,
+                "descriptive_fields": [{"id": "11", "name": "roll_out_plan"}],
+            })
+
+        client = make_client(accept)
+        main._client = client
+        failed, silent = {}, []
+        try:
+            async with create_connected_server_and_client_session(main.server) as session:
+                for tool in (await session.list_tools()).tools:
+                    arguments = sample(tool.inputSchema) if tool.inputSchema.get("required") else {}
+                    sent_before = len(client.requests)
+                    result = await session.call_tool(tool.name, arguments)
+                    if result.isError:
+                        failed[tool.name] = result.content[0].text
+                    elif len(client.requests) == sent_before:
+                        silent.append(tool.name)
+        finally:
+            await client.close()
+            main._client = None
+
+        unexpected = {name: text for name, text in failed.items() if name not in BROKEN_HANDLERS}
+        self.assertEqual(unexpected, {})
+        self.assertEqual(sorted(BROKEN_HANDLERS - set(failed)), [], "these tools work now: remove them from the list")
+        self.assertEqual(silent, [], "these tools answered without calling the API")
+
+
 if __name__ == "__main__":
     unittest.main()

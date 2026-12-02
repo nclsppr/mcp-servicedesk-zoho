@@ -26,7 +26,7 @@ INSTRUCTIONS = (
     "Tools for ServiceDesk Plus (API v3).\n"
     "Results are compacted: empty values, UI attributes and inline HTML styling are left out, and a user "
     "referenced by a record is reduced to id, name and email_id. Add \"raw\": true to the arguments of any "
-    "tool to get the unmodified API response.\n"
+    "tool to get the unmodified API response, for example to copy a formatted text exactly.\n"
     "list_tickets, search_tickets, list_changes (newest first) and list_change_tasks return a summary of "
     "each entry, at most 100 per call: use \"fields\" to choose other fields and \"start_index\" to page "
     "while list_info.has_more_rows is true.\n"

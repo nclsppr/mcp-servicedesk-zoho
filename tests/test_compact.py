@@ -59,6 +59,10 @@ class CompactTests(unittest.TestCase):
             "status": {"name": "Open", "id": "1"},
             "roll_out_plan": {"description": "<div>x</div>", "id": "5"}}})
 
+    def test_color_that_is_not_a_display_color_is_kept(self):
+        self.assertEqual(compact({"asset": {"name": "Printer", "color": "Black", "toner": {"color": True}}}),
+                         {"asset": {"name": "Printer", "color": "Black", "toner": {"color": True}}})
+
     def test_plan_keeps_its_content(self):
         """A plan has an id and a name like a mere reference, but its description is the point"""
         plan = {"name": "roll_out_plan", "id": "5", "description": "<div>See tasks</div>",
@@ -133,6 +137,17 @@ class CleanHtmlTests(unittest.TestCase):
     def test_attribute_values_containing_angle_brackets_do_not_break_tags(self):
         self.assertEqual(clean_html('<span title="a > b" style="x">kept</span>'), "kept")
         self.assertEqual(clean_html('<div title="a > b" style="x">kept</div>'), '<div title="a > b">kept</div>')
+
+    def test_attribute_value_that_mentions_style_is_left_alone(self):
+        link = '<a title="use style=bold or class=x" href="https://example.com">link</a>'
+        self.assertEqual(clean_html(link), link)
+
+    def test_unquoted_and_upper_case_attributes_are_removed_too(self):
+        self.assertEqual(clean_html('<TD CLASS=cell width=10 STYLE=color:red>x</TD>'), '<TD width=10>x</TD>')
+
+    def test_self_closing_tags_are_kept(self):
+        self.assertEqual(clean_html('<div class="a">line<br /><img class="b" src="x.png" /></div>'),
+                         '<div>line<br /><img src="x.png" /></div>')
 
     def test_plain_text_is_left_alone(self):
         for text in ("no markup at all", "if a < b and c > d", 'set class="x" on the <new> element', ""):

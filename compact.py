@@ -10,7 +10,10 @@ import re
 from typing import Any
 
 # Attributes that only serve the web UI
-NOISE_KEYS = frozenset({"profile_pic", "image_token", "color"})
+NOISE_KEYS = frozenset({"profile_pic", "image_token"})
+
+# The display color of a status, a priority, a change type...; any other "color" is data and is kept
+_CSS_COLOR = re.compile(r"#[0-9a-fA-F]{3,8}$")
 
 # What is kept of a user that is referenced by another record
 USER_KEYS = ("id", "name", "email_id")
@@ -24,8 +27,17 @@ _FIELD_DEPTH = 2
 _EMPTY = (None, "", [], {})
 
 _TAG = re.compile(r"""<[a-zA-Z](?:[^>"']|"[^"]*"|'[^']*')*>""")
-_STYLE_ATTRIBUTE = re.compile(r"""\s+(?:style|class)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""", re.IGNORECASE)
+# One attribute of a tag, with its value: a quoted value is consumed whole, whatever it contains
+_ATTRIBUTE = re.compile(r"""\s+([^\s=>/"']+)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>"']+))?""")
 _STYLING_TAG = re.compile(r"""</?(?:span|font)\b(?:[^>"']|"[^"]*"|'[^']*')*>""", re.IGNORECASE)
+_STYLING_ATTRIBUTES = ("style", "class")
+
+
+def _without_styling(tag: "re.Match[str]") -> str:
+    return _ATTRIBUTE.sub(
+        lambda attribute: "" if attribute.group(1).lower() in _STYLING_ATTRIBUTES else attribute.group(0),
+        tag.group(0),
+    )
 
 
 def clean_html(text: str) -> str:
@@ -36,8 +48,7 @@ def clean_html(text: str) -> str:
     """
     if "<" not in text:
         return text
-    text = _STYLING_TAG.sub("", text)
-    return _TAG.sub(lambda tag: _STYLE_ATTRIBUTE.sub("", tag.group(0)), text)
+    return _TAG.sub(_without_styling, _STYLING_TAG.sub("", text))
 
 
 def _is_success(status: Any) -> bool:
@@ -53,7 +64,7 @@ def _compact(value: Any, depth: int) -> Any:
             return {key: value[key] for key in USER_KEYS if value.get(key) not in _EMPTY}
         result = {}
         for key, item in value.items():
-            if key in NOISE_KEYS:
+            if key in NOISE_KEYS or (key == "color" and isinstance(item, str) and _CSS_COLOR.match(item)):
                 continue
             if key == "short_description" and isinstance(item, str):
                 # An excerpt made by stripping the HTML of the description: its line breaks mean nothing
@@ -80,7 +91,7 @@ def compact(result: Any) -> Any:
 
     - empty values (null, "", [], {}) are left out, except an empty list of results;
     - the response_status is left out when it only reports success and something else is returned;
-    - UI-only attributes are left out (pictures, image tokens, colors);
+    - UI-only attributes are left out (pictures, image tokens, display colors);
     - a user referenced by a record is reduced to id, name and email_id
       (a user that is the record itself, as in a list of users, is kept whole);
     - inline styling is removed from HTML;

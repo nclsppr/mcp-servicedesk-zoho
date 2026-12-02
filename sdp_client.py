@@ -520,6 +520,32 @@ class ServiceDeskPlusClient:
             data=wrapper
         )
 
+    async def get_change_tasks(self, change_id: str, limit: int = 100) -> Dict[str, Any]:
+        """Get the tasks of a change (list view omits task descriptions)"""
+        input_data = {"list_info": {"row_count": min(limit, Config.MAX_LIMIT)}}
+        return await self._make_request(
+            "GET",
+            f"{Config.API_ENDPOINTS['changes']}/{change_id}/tasks",
+            data=input_data
+        )
+
+    async def get_change_task(self, change_id: str, task_id: str) -> Dict[str, Any]:
+        """Get one task of a change, including its description"""
+        return await self._make_request(
+            "GET",
+            f"{Config.API_ENDPOINTS['changes']}/{change_id}/tasks/{task_id}"
+        )
+
+    async def create_change_task(self, change_id: str, task_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Create a task on a change - title is mandatory"""
+        if "title" not in task_data:
+            raise ValueError("Required field 'title' is missing")
+        return await self._make_request(
+            "POST",
+            f"{Config.API_ENDPOINTS['changes']}/{change_id}/tasks",
+            data={"task": task_data}
+        )
+
     # ==================== PROBLEM MANAGEMENT (On-Premise only) ====================
     
     async def get_problems(

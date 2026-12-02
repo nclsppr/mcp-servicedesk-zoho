@@ -2993,6 +2993,59 @@ async def handle_list_tools() -> ListToolsResult:
                 },
                 "required": ["change_id", "change"]
             }
+        ),
+        Tool(
+            name="list_change_tasks",
+            description="List the tasks of a change (without descriptions; use get_change_task for details)",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "change_id": {
+                        "type": "string",
+                        "description": "ID of the change"
+                    }
+                },
+                "required": ["change_id"]
+            }
+        ),
+        Tool(
+            name="get_change_task",
+            description="Get one task of a change, including its description",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "change_id": {
+                        "type": "string",
+                        "description": "ID of the change"
+                    },
+                    "task_id": {
+                        "type": "string",
+                        "description": "ID of the task"
+                    }
+                },
+                "required": ["change_id", "task_id"]
+            }
+        ),
+        Tool(
+            name="create_change_task",
+            description=(
+                "Create a task on a change. 'task' is the raw SDP v3 task object "
+                "(title, description, owner, group, priority, scheduled_start_time, ...)"
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "change_id": {
+                        "type": "string",
+                        "description": "ID of the change"
+                    },
+                    "task": {
+                        "type": "object",
+                        "description": "SDP v3 task object; 'title' is mandatory"
+                    }
+                },
+                "required": ["change_id", "task"]
+            }
         )
     ]
     return ListToolsResult(tools=tools)
@@ -3711,6 +3764,15 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> CallToolResu
 
             elif name == "update_change":
                 result = await client.update_change(arguments["change_id"], arguments["change"])
+
+            elif name == "list_change_tasks":
+                result = await client.get_change_tasks(arguments["change_id"])
+
+            elif name == "get_change_task":
+                result = await client.get_change_task(arguments["change_id"], arguments["task_id"])
+
+            elif name == "create_change_task":
+                result = await client.create_change_task(arguments["change_id"], arguments["task"])
 
             else:
                 result = {"error": f"Unknown tool: {name}"}

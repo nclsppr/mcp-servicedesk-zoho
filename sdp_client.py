@@ -712,7 +712,7 @@ class ServiceDeskPlusClient:
         start_index: int = 1,
         fields: Optional[List[str]] = None
     ) -> Dict[str, Any]:
-        """Get the tasks of a change (the API never returns task descriptions in a list)"""
+        """Get the tasks of a change; a task carries its description only when 'description' is among the fields"""
         list_info = self._list_info(limit, start_index, fields, self.SUMMARY_FIELDS["change_tasks"])
         return await self._make_request(
             "GET",

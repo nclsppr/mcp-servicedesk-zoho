@@ -27,13 +27,13 @@ INSTRUCTIONS = (
     "Results are compacted: empty values, UI attributes and inline HTML styling are left out, and a user "
     "referenced by a record is reduced to id, name and email_id. Add \"raw\": true to the arguments of any "
     "tool to get the unmodified API response.\n"
-    "list_tickets, search_tickets, list_changes and list_change_tasks return a summary of each entry, "
-    "newest first, at most 100 per call: use \"fields\" to choose other fields and \"start_index\" to page "
+    "list_tickets, search_tickets, list_changes (newest first) and list_change_tasks return a summary of "
+    "each entry, at most 100 per call: use \"fields\" to choose other fields and \"start_index\" to page "
     "while list_info.has_more_rows is true.\n"
     "Changes: create_change and update_change take the API change object. Dates are "
     "{\"value\": \"<epoch milliseconds>\"}. The plans (roll_out_plan, back_out_plan, impact_details, "
     "checklist) are given as text or HTML in that object or with set_change_plans. Tasks are added with "
-    "create_change_task.\n"
+    "create_change_task; list_change_tasks with \"description\" in \"fields\" returns the text of every task.\n"
     "A failed call is returned as an error carrying the messages of the API."
 )
 
@@ -3120,8 +3120,8 @@ async def handle_list_tools() -> ListToolsResult:
         Tool(
             name="list_change_tasks",
             description=(
-                "List the tasks of a change. Returns a summary of each task; the description of a task "
-                "is only given by get_change_task."
+                "List the tasks of a change. Returns a summary of each task, without its description: "
+                "name \"description\" in 'fields' to get the descriptions of all tasks in one call."
             ),
             inputSchema={
                 "type": "object",

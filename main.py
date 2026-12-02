@@ -3046,6 +3046,28 @@ async def handle_list_tools() -> ListToolsResult:
                 },
                 "required": ["change_id", "task"]
             }
+        ),
+        Tool(
+            name="update_change_task",
+            description="Update fields of a task of a change with a raw SDP v3 task object",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "change_id": {
+                        "type": "string",
+                        "description": "ID of the change"
+                    },
+                    "task_id": {
+                        "type": "string",
+                        "description": "ID of the task"
+                    },
+                    "task": {
+                        "type": "object",
+                        "description": "SDP v3 task fields to update"
+                    }
+                },
+                "required": ["change_id", "task_id", "task"]
+            }
         )
     ]
     return ListToolsResult(tools=tools)
@@ -3773,6 +3795,11 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> CallToolResu
 
             elif name == "create_change_task":
                 result = await client.create_change_task(arguments["change_id"], arguments["task"])
+
+            elif name == "update_change_task":
+                result = await client.update_change_task(
+                    arguments["change_id"], arguments["task_id"], arguments["task"]
+                )
 
             else:
                 result = {"error": f"Unknown tool: {name}"}

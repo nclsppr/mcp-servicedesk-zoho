@@ -546,6 +546,14 @@ class ServiceDeskPlusClient:
             data={"task": task_data}
         )
 
+    async def update_change_task(self, change_id: str, task_id: str, task_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Update a task of a change"""
+        return await self._make_request(
+            "PUT",
+            f"{Config.API_ENDPOINTS['changes']}/{change_id}/tasks/{task_id}",
+            data={"task": task_data}
+        )
+
     # ==================== PROBLEM MANAGEMENT (On-Premise only) ====================
     
     async def get_problems(

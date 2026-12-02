@@ -152,7 +152,9 @@ class ServiceDeskPlusClient:
                 trust_env=False,
                 follow_redirects=True,
                 timeout=httpx.Timeout(Config.REQUEST_TIMEOUT, connect=min(10, Config.REQUEST_TIMEOUT)),
-                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5, keepalive_expiry=60),
+                # An idle connection is dropped before the server closes it on its side (after 40 to 60 s
+                # as measured), so that a write, which is not retried, is never sent on a dying connection
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5, keepalive_expiry=30),
             )
         return self._http
 

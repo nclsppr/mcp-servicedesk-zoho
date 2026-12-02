@@ -60,3 +60,4 @@ logs/
 # Debug/test scripts (not part of the server)
 debug_*.py
 count_tools.py
+.deps/

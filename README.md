@@ -8,7 +8,9 @@ MCP (Model Context Protocol) server for **ManageEngine ServiceDesk Plus** — ex
 - **Dual auth**: Cloud (`authtoken` header) + On-Premise (session cookie + `Authtoken` header)
 - **PORTALID header** — required for On-Premise API v3
 - **stdio transport** — plug directly into VS Code, Cursor, Obsidian, Claude Desktop, or any MCP client
-- **Async** — built on `aiohttp` (Cloud) and `requests` (On-Premise session)
+- **Async** — built on `httpx`: one connection kept open for all tool calls
+- **Compact results** — empty values, UI attributes and inline HTML styling are left out; add `"raw": true` to the arguments of any tool to get the unmodified API response
+- **Summaries in lists** — `list_tickets`, `search_tickets`, `list_changes` and `list_change_tasks` return a summary of each entry, with `fields` to choose other fields and `start_index` to page
 
 > **Note:** Some admin operations (user-site assignment, group CRUD, department CRUD) are not available through the v3 API. See [API_ANALYSIS.md](API_ANALYSIS.md) for full details.
 

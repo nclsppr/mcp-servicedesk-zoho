@@ -10,7 +10,7 @@ RUN pip install --no-cache-dir \
     --trusted-host pypi.python.org \
     -r requirements.txt
 
-COPY config.py sdp_client.py admin_client.py main.py ./
+COPY config.py sdp_client.py admin_client.py compact.py main.py ./
 
 ENV PYTHONUNBUFFERED=1
 # Avoid corporate proxies for internal SDP hosts (override as needed)

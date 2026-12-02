@@ -3828,9 +3828,11 @@ async def main():
     # Validate configuration
     config_validation = Config.validate_config()
     if not config_validation["valid"]:
-        print("Configuration errors:")
+        import sys
+
+        print("Configuration errors:", file=sys.stderr)
         for issue in config_validation["issues"]:
-            print(f"  - {issue}")
+            print(f"  - {issue}", file=sys.stderr)
         return
     
     # Run the server

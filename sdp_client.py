@@ -8,6 +8,7 @@ Reference:
 import aiohttp
 import json
 import re
+import sys
 from urllib.parse import urlencode
 from typing import Dict, Any, List, Optional
 from config import Config
@@ -52,7 +53,7 @@ class ServiceDeskPlusClient:
             return True
             
         if not self.api_key:
-            print("API Key not configured")
+            print("API Key not configured", file=sys.stderr)
             return False
             
         try:
@@ -62,7 +63,7 @@ class ServiceDeskPlusClient:
                 return await self._authenticate_cloud()
                         
         except Exception as e:
-            print(f"Authentication error: {e}")
+            print(f"Authentication error: {e}", file=sys.stderr)
             return False
     
     async def _authenticate_cloud(self) -> bool:
@@ -81,7 +82,7 @@ class ServiceDeskPlusClient:
                 return True
             else:
                 text = await response.text()
-                print(f"Authentication failed: {response.status} - {text}")
+                print(f"Authentication failed: {response.status} - {text}", file=sys.stderr)
                 return False
     
     async def _authenticate_onpremise(self) -> bool:
@@ -116,15 +117,15 @@ class ServiceDeskPlusClient:
             return True
 
         if not (self.username and self.password):
-            print(f"On-Premise Authtoken-only auth failed: {r.status_code} - {r.text[:200]}")
-            print("Set SDP_USERNAME and SDP_PASSWORD to enable session+Authtoken fallback")
+            print(f"On-Premise Authtoken-only auth failed: {r.status_code} - {r.text[:200]}", file=sys.stderr)
+            print("Set SDP_USERNAME and SDP_PASSWORD to enable session+Authtoken fallback", file=sys.stderr)
             return False
 
         # Step 2: Fall back to session cookie + Authtoken
         login_page = self._http_session.get(f"{self.base_url}/", timeout=Config.REQUEST_TIMEOUT)
         csrf_match = re.search(r'name="sdplogincsrfparam" value="([^"]+)"', login_page.text)
         if not csrf_match:
-            print("Could not find CSRF token")
+            print("Could not find CSRF token", file=sys.stderr)
             return False
 
         login_data = {
@@ -140,7 +141,7 @@ class ServiceDeskPlusClient:
         )
 
         if login_resp.status_code != 200:
-            print(f"Login failed: {login_resp.status_code}")
+            print(f"Login failed: {login_resp.status_code}", file=sys.stderr)
             return False
 
         r = self._http_session.get(
@@ -153,7 +154,7 @@ class ServiceDeskPlusClient:
             self._auth_valid = True
             return True
 
-        print(f"On-Premise API auth failed: {r.status_code} - {r.text[:200]}")
+        print(f"On-Premise API auth failed: {r.status_code} - {r.text[:200]}", file=sys.stderr)
         return False
     
     def _get_headers(self) -> Dict[str, str]:

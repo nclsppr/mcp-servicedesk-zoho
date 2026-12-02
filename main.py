@@ -2922,6 +2922,77 @@ async def handle_list_tools() -> ListToolsResult:
                 "type": "object",
                 "properties": {}
             }
+        ),
+
+        # ==================== CHANGE MANAGEMENT ====================
+        Tool(
+            name="list_changes",
+            description="List changes, optionally filtered by a text contained in the title",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "title_contains": {
+                        "type": "string",
+                        "description": "Only return changes whose title contains this text"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of changes (default: 50, max: 100)",
+                        "default": 50
+                    }
+                }
+            }
+        ),
+        Tool(
+            name="get_change",
+            description="Get the full details of a change by ID",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "change_id": {
+                        "type": "string",
+                        "description": "ID of the change"
+                    }
+                },
+                "required": ["change_id"]
+            }
+        ),
+        Tool(
+            name="create_change",
+            description=(
+                "Create a change. 'change' is the raw SDP v3 change object "
+                "(title, description, template, change_type, group, change_owner, "
+                "change_requester, change_manager, site, account, roles, udf_fields, "
+                "roll_out_plan, back_out_plan, impact_details, ...)"
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "change": {
+                        "type": "object",
+                        "description": "SDP v3 change object; 'title' is mandatory"
+                    }
+                },
+                "required": ["change"]
+            }
+        ),
+        Tool(
+            name="update_change",
+            description="Update fields of an existing change with a raw SDP v3 change object",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "change_id": {
+                        "type": "string",
+                        "description": "ID of the change"
+                    },
+                    "change": {
+                        "type": "object",
+                        "description": "SDP v3 change fields to update"
+                    }
+                },
+                "required": ["change_id", "change"]
+            }
         )
     ]
     return ListToolsResult(tools=tools)
@@ -3621,6 +3692,25 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> CallToolResu
 
             elif name == "get_statuses":
                 result = await client.get_statuses()
+
+            # ==================== CHANGE MANAGEMENT ====================
+
+            elif name == "list_changes":
+                title = arguments.get("title_contains")
+                criteria = [{"field": "title", "condition": "contains", "value": title}] if title else None
+                result = await client.get_changes(
+                    limit=arguments.get("limit", 50),
+                    search_criteria=criteria
+                )
+
+            elif name == "get_change":
+                result = await client.get_change(arguments["change_id"])
+
+            elif name == "create_change":
+                result = await client.create_change(arguments["change"])
+
+            elif name == "update_change":
+                result = await client.update_change(arguments["change_id"], arguments["change"])
 
             else:
                 result = {"error": f"Unknown tool: {name}"}

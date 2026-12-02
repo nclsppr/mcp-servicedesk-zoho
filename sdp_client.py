@@ -505,9 +505,9 @@ class ServiceDeskPlusClient:
         )
         
     async def create_change(self, change_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Create a new change"""
-        if "subject" not in change_data:
-            raise ValueError("Required field 'subject' is missing")
+        """Create a new change - title is mandatory"""
+        if "title" not in change_data:
+            raise ValueError("Required field 'title' is missing")
         wrapper = {"change": change_data}
         return await self._make_request("POST", Config.API_ENDPOINTS["changes"], data=wrapper)
         
